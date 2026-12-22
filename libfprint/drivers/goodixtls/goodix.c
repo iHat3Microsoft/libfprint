@@ -48,6 +48,9 @@ typedef struct
 
   GoodixCallbackInfo *tls_ready_callback;
 
+  gboolean tls_handshaking;
+  gboolean tls_cancelled; /* cancelled during the handshake, reported after it */
+
   GCancellable *transfer_cancel_tkn;
   gboolean inited;
 
@@ -105,6 +108,14 @@ goodix_cancel_pending_command(FpDevice *dev)
 {
   FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private(
       FPI_DEVICE_GOODIXTLS(dev));
+
+  /* Abandoning the handshake can leave the sensor ignoring plain commands.
+   * It is short, so let it finish and report the cancellation then. */
+  if (priv->tls_handshaking)
+    {
+      priv->tls_cancelled = TRUE;
+      return;
+    }
 
   /* Complete the innermost command callback, letting nested SSMs unwind.
    * A SIGFM worker, when active instead, owns the device cancellable. */
@@ -447,6 +458,15 @@ goodix_receive_data_cb(FpiUsbTransfer *transfer, FpDevice *dev, gpointer user_da
   if (error)
     {
       gboolean fatal;
+
+      /* Left over from before the device was reopened, which started its own
+       * read loop: resubmitting would add a second one. */
+      if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)
+          || g_error_matches(error, G_USB_DEVICE_ERROR, G_USB_DEVICE_ERROR_CANCELLED))
+        {
+          g_error_free(error);
+          return;
+        }
 
       priv->consecutive_errors++;
       fatal = (priv->consecutive_errors >= GOODIX_MAX_CONSECUTIVE_ERRORS)
@@ -862,7 +882,7 @@ goodix_send_request_tls_connection(FpDevice *dev, GoodixDefaultCallback callback
   GoodixNone payload = {};
 
   goodix_send_protocol(dev, GOODIX_CMD_REQUEST_TLS_CONNECTION, (guint8 *)&payload,
-                       sizeof(payload), NULL, TRUE, 0, TRUE,
+                       sizeof(payload), NULL, TRUE, GOODIX_TLS_TIMEOUT, TRUE,
                        callback ? goodix_receive_default : NULL,
                        goodix_make_cb_info (G_CALLBACK (callback), user_data));
 }
@@ -1028,6 +1048,8 @@ goodix_read_tls(FpDevice *dev, GoodixTlsCallback callback, gpointer user_data)
   priv->user_data = user_data;
   priv->reply = TRUE;
   priv->cmd = 0;
+  priv->timeout = fpi_device_add_timeout(dev, GOODIX_TLS_TIMEOUT,
+                                         goodix_receive_timeout_cb, NULL, NULL);
 }
 
 static void
@@ -1067,43 +1089,49 @@ enum goodix_tls_handshake_stages
   TLS_HANDSHAKE_STAGE_NUM,
 };
 
+/* Complete goodix_tls_init(). Takes ownership of error. */
+static void
+goodix_tls_report_ready(FpDevice *dev, GError *error)
+{
+  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(dev);
+  FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private(self);
+  g_autofree GoodixCallbackInfo *callback = g_steal_pointer(&priv->tls_ready_callback);
+
+  if (priv->tls_cancelled && !error)
+    error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED,
+                                "Fingerprint operation cancelled");
+  priv->tls_handshaking = FALSE;
+  priv->tls_cancelled = FALSE;
+
+  if (callback)
+    ((GoodixNoneCallback)callback->callback)(dev, callback->user_data, error);
+  else
+    g_clear_error(&error);
+}
+
 static void
 on_tls_successfully_established(FpDevice *dev, gpointer user_data, GError *error)
 {
   fp_dbg("HANDSHAKE DONE");
-  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(dev);
-  FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private(self);
-  GoodixCallbackInfo *callback = g_steal_pointer(&priv->tls_ready_callback);
 
   /* This command normally ends in its 10 ms timeout, so only a cancellation
    * is a real error here; dropping it would send the SSM on to FDT_DOWN. */
   if (error && !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
     g_clear_error(&error);
 
-  if (callback)
-    {
-      ((GoodixNoneCallback)callback->callback)(dev, callback->user_data, error);
-      g_free(callback);
-    }
-  else
-    g_clear_error(&error);
+  goodix_tls_report_ready(dev, error);
 }
 static void
 tls_handshake_done(FpiSsm *ssm, FpDevice *dev, GError *error)
 {
+  FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(dev);
+  FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private(self);
+
+  priv->tls_handshaking = FALSE;
   if (error)
     {
       fp_err("TLS handshake failed: %s (code: %d)", error->message, error->code);
-      FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(dev);
-      FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private(self);
-      GoodixCallbackInfo *callback = g_steal_pointer(&priv->tls_ready_callback);
-      if (callback)
-        {
-          ((GoodixNoneCallback)callback->callback)(dev, callback->user_data, error);
-          g_free(callback);
-        }
-      else
-        g_error_free(error);
+      goodix_tls_report_ready(dev, error);
       return;
     }
   goodix_send_tls_successfully_established(dev, on_tls_successfully_established, NULL);
@@ -1179,7 +1207,7 @@ on_goodix_request_tls_connection(FpDevice *dev, guint8 *data, guint16 length,
   if (error)
     {
       fp_err("failed to get tls handshake: %s", error->message);
-      goodix_send_tls_successfully_established(FP_DEVICE(dev), NULL, NULL);
+      goodix_tls_report_ready(dev, error);
       return;
     }
   FpiDeviceGoodixTls *self = FPI_DEVICE_GOODIXTLS(user_data);
@@ -1189,6 +1217,7 @@ on_goodix_request_tls_connection(FpDevice *dev, guint8 *data, guint16 length,
   if (sent < 0)
     {
       fp_err ("TLS client write failed during handshake request");
+      goodix_tls_report_ready (dev, fpi_device_error_new (FP_DEVICE_ERROR_PROTO));
       return;
     }
 
@@ -1240,6 +1269,8 @@ goodix_tls_init(FpDevice *dev, GoodixNoneCallback callback, gpointer user_data)
       return;
     }
 
+  priv->tls_cancelled = FALSE;
+  priv->tls_handshaking = TRUE;
   goodix_tls_ready(s, NULL, self);
 }
 

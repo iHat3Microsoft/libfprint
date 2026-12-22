@@ -145,6 +145,54 @@ test_tls_established (gconstpointer user_data)
   g_clear_error (&result.error);
 }
 
+static void
+test_tls_request_failure (void)
+{
+  g_autoptr(FpDevice) dev = g_object_new (test_goodix_device_get_type (), NULL);
+  FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private (
+      FPI_DEVICE_GOODIXTLS (dev));
+  TlsReadyResult result = { 0 };
+
+  priv->tls_ready_callback = goodix_make_cb_info (G_CALLBACK (tls_ready), &result);
+  priv->tls_handshaking = TRUE;
+  g_test_expect_message ("libfprint-goodixtls", G_LOG_LEVEL_CRITICAL,
+                         "*failed to get tls handshake*");
+  on_goodix_request_tls_connection (dev, NULL, 0, dev,
+                                    g_error_new_literal (G_IO_ERROR, G_IO_ERROR_TIMED_OUT,
+                                                         "Command timed out"));
+  g_test_assert_expected_messages ();
+  g_assert_cmpuint (result.calls, ==, 1);
+  g_assert_error (result.error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT);
+  g_assert_false (priv->tls_handshaking);
+  g_clear_error (&result.error);
+}
+
+static void
+test_tls_handshake_cancel (void)
+{
+  g_autoptr(FpDevice) dev = g_object_new (test_goodix_device_get_type (), NULL);
+  FpiDeviceGoodixTlsPrivate *priv = fpi_device_goodixtls_get_instance_private (
+      FPI_DEVICE_GOODIXTLS (dev));
+  TlsReadyResult result = { 0 };
+
+  /* State left by goodix_read_tls (): waiting for the sensor's next flight. */
+  priv->tls_ready_callback = goodix_make_cb_info (G_CALLBACK (tls_ready), &result);
+  priv->tls_handshaking = TRUE;
+  priv->reply = TRUE;
+
+  /* The handshake must be left alone... */
+  goodix_cancel_pending_command (dev);
+  g_assert_true (priv->reply);
+  g_assert_cmpuint (result.calls, ==, 0);
+
+  /* ...and the cancellation reported when it is over. */
+  goodix_tls_report_ready (dev, NULL);
+  g_assert_cmpuint (result.calls, ==, 1);
+  g_assert_error (result.error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+  g_assert_false (priv->tls_cancelled);
+  g_clear_error (&result.error);
+}
+
 int
 main (int argc, char **argv)
 {
@@ -155,5 +203,7 @@ main (int argc, char **argv)
   g_test_add_func ("/goodixtls/tls/failure", test_tls_failure);
   g_test_add_data_func ("/goodixtls/tls/established/timeout", GINT_TO_POINTER (FALSE), test_tls_established);
   g_test_add_data_func ("/goodixtls/tls/established/cancel", GINT_TO_POINTER (TRUE), test_tls_established);
+  g_test_add_func ("/goodixtls/tls/request/failure", test_tls_request_failure);
+  g_test_add_func ("/goodixtls/tls/handshake/cancel", test_tls_handshake_cancel);
   return g_test_run ();
 }

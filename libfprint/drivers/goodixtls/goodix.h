@@ -26,6 +26,7 @@
 
 /* 1 second USB timeout */
 #define GOODIX_TIMEOUT (1000)
+#define GOODIX_TLS_TIMEOUT (2000) /* per handshake step */
 
 G_DECLARE_DERIVABLE_TYPE(FpiDeviceGoodixTls, fpi_device_goodixtls, FPI, DEVICE_GOODIXTLS,
                          FpDevice)
